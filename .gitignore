@@ -1,0 +1,20 @@
+# Datasets & Local Data
+data/
+*.json
+*.csv
+*.parquet
+*.7z
+
+# Docker Persistent Volumes
+hdfs_namenode/
+hdfs_datanode/
+mongo_data/
+
+# Python & IDE
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+.vscode/
+.DS_Store
