@@ -1,0 +1,2 @@
+# Skrip bash harus LF; versi CRLF (hasil clone di Windows) gagal dijalankan bash
+*.sh text eol=lf
