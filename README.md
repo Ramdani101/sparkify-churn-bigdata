@@ -2,16 +2,250 @@
 
 Proyek Akhir Mata Kuliah Big Data 2026 — S1 Informatika UNESA
 
-## Arsitektur Sistem
-`Sparkify Event Logs (JSON)` $\rightarrow$ `HDFS` $\rightarrow$ `Apache Spark (ETL & Spark SQL)` $\rightarrow$ `Spark MLlib (GBT)` $\rightarrow$ `MongoDB`
+Proyek ini memprediksi pengguna yang akan berhenti berlangganan (*churn*) dari log aktivitas layanan streaming musik fiktif **Sparkify**. Data disimpan di **HDFS**, lalu diolah dan dimodelkan dengan **Apache Spark (Spark SQL + MLlib)**. Pengguna yang diprediksi berisiko churn disimpan ke **MongoDB**. Semua komponen berjalan di satu laptop dengan Docker.
 
-## Pembagian Folder & Branch
-* `infra/` & `docker-compose.yml` — **Orang 1** (Branch: `feat/infra`)
-* `src/etl/` — **Orang 2** (Branch: `feat/etl`)
-* `src/ml/` — **Orang 3** (Branch: `feat/ml`)
-* `paper/` — **Orang 4** (Branch: `docs/paper`)
+```
+Sparkify event log (JSON) ─► HDFS ─► Spark SQL (ETL & analisis) ─► Spark MLlib (GBT vs Logistic Regression) ─► MongoDB
+```
 
-## 1. Download Dataset (Jangan di-commit ke Git)
-Unduh dataset mini (128 MB) ke folder `data/`:
+---
+
+## 1. Kebutuhan
+
+| Kebutuhan | Keterangan |
+|---|---|
+| Docker Desktop | *Settings → Resources*: RAM **8–10 GB**, CPU ≥ 4, disk ≥ 40 GB (dataset full) |
+| Git | Perintah di README ini ditulis untuk **Git Bash**. Lihat [Catatan Windows](#9-catatan-windows-cmd--powershell) untuk CMD/PowerShell |
+| Internet | build image pertama kali & unduh dataset |
+
+---
+
+## 2. Quick Start (dataset mini)
+
 ```bash
-curl -L [https://udacity-dsnd.s3.amazonaws.com/sparkify/mini_sparkify_event_data.json](https://udacity-dsnd.s3.amazonaws.com/sparkify/mini_sparkify_event_data.json) -o data/mini_sparkify_event_data.json
+git clone <url-repo> sparkify-churn-bigdata
+cd sparkify-churn-bigdata
+
+# 1. Build image Spark & nyalakan cluster (pertama kali beberapa menit)
+docker compose up -d --build
+docker compose ps                     # namenode, datanode, mongodb harus "healthy"
+
+# 2. Unduh dataset mini ke ./data lalu upload ke HDFS
+bash scripts/01_hdfs_ingest.sh
+
+# 3. Feature engineering + training (GBT & Logistic Regression)  ±5 menit
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/ml/03_feature_and_train.py \
+    --input hdfs://namenode:9000/bigdata/sparkify/raw/mini_sparkify_event_data.json
+
+# 4. Simpan pengguna berisiko churn ke MongoDB, lalu baca kembali
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-scripts/04_mongo_serve.py
+```
+
+> Tanpa `--input`, langkah 3 membaca data bersih hasil ETL di `/bigdata/sparkify/processed/clean_events.parquet`. Skrip ETL (`02`) masih dalam pengerjaan.
+
+**Hasil yang muncul:**
+- **HDFS** `/bigdata/sparkify/`: `features/`, `models/`, `output/predictions_{gbt,baseline}.parquet`
+- **Laptop** `data/ml_results/ml_summary_frac1.0.json`: metrik evaluasi, parameter terbaik, waktu eksekusi
+- **MongoDB** `sparkify_db.churn_predictions`: satu dokumen per pengguna yang diprediksi churn
+
+### Cek bahwa cluster berfungsi
+
+```bash
+docker exec spark-master python3 -c "import numpy, pandas, pymongo; print('OK')"   # library Python
+docker exec namenode hdfs dfsadmin -report | head -20                             # 1 datanode hidup
+docker exec mongodb mongosh --quiet --eval "db.adminCommand('ping')"              # MongoDB hidup
+```
+
+---
+
+## 3. Struktur Repo
+
+```
+├── docker-compose.yml          definisi semua container
+├── infra/
+│   ├── hadoop.env              konfigurasi HDFS
+│   └── spark/
+│       ├── Dockerfile          image Spark + numpy, pandas, pymongo
+│       └── spark-defaults.conf konfigurasi default spark-submit
+├── scripts/
+│   ├── 01_hdfs_ingest.sh       unduh dataset + upload ke HDFS
+│   └── 04_mongo_serve.py       prediksi HDFS → MongoDB + read-back
+├── src/
+│   ├── etl/                    pembersihan data & analisis Spark SQL
+│   └── ml/                     feature engineering, training, evaluasi
+├── paper/                      artikel & screenshot
+└── data/                       dataset & hasil (tidak di-commit, ada di .gitignore)
+```
+
+### Layout HDFS
+
+| Path | Isi |
+|---|---|
+| `/bigdata/sparkify/raw/` | dataset mentah (`mini_sparkify_event_data.json`, `sparkify_event_data.json`) |
+| `/bigdata/sparkify/processed/` | data bersih (Parquet) |
+| `/bigdata/sparkify/features/` | fitur per pengguna |
+| `/bigdata/sparkify/models/` | pipeline model tersimpan |
+| `/bigdata/sparkify/output/` | prediksi data uji |
+
+---
+
+## 4. Dataset
+
+| Item | Mini | Full |
+|---|---|---|
+| Sumber | Udacity Data Scientist Nanodegree — `https://udacity-dsnd.s3.amazonaws.com/sparkify/` | sama |
+| Lisensi / ketentuan | Disediakan Udacity untuk keperluan pendidikan; lisensi eksplisit belum ditemukan (perlu dicek) | sama |
+| Ukuran file | 122,5 MB (128.477.301 byte) | ±12 GB (diisi setelah unduh) |
+| Jumlah event (baris) | 286.500 | diisi setelah unduh |
+| Pengguna valid (`userId` tidak kosong) | 225 | diisi |
+| Pengguna churn (`Cancellation Confirmation`) | 52 (±23%) | diisi |
+| Format | JSON Lines (1 event per baris) | sama |
+
+Kolom (18): `artist, auth, firstName, gender, itemInSession, lastName, length, level, location, method, page, registration, sessionId, song, status, ts, userAgent, userId`.
+`firstName` dan `lastName` adalah data pribadi (simulasi) dan tidak dipakai dalam analisis.
+
+```bash
+bash scripts/01_hdfs_ingest.sh          # mini -> hdfs:///bigdata/sparkify/raw/mini_sparkify_event_data.json
+bash scripts/01_hdfs_ingest.sh full     # full -> hdfs:///bigdata/sparkify/raw/sparkify_event_data.json
+```
+Unduhan yang terputus bisa dilanjutkan dengan menjalankan ulang perintah yang sama. Unduh manual tanpa skrip:
+```bash
+curl -fL https://udacity-dsnd.s3.amazonaws.com/sparkify/mini_sparkify_event_data.json -o data/mini_sparkify_event_data.json
+```
+
+---
+
+## 5. Arsitektur Cluster
+
+```
+              Laptop (Docker Desktop)                       jaringan: bigdata-net
+ ┌───────────────────────────────────────────────────────────────────────────────┐
+ │  ┌──────────┐   ┌──────────┐        ┌──────────────┐    ┌──────────────┐      │
+ │  │ namenode │◄──│ datanode │◄───────│ spark-master │───►│ spark-worker │      │
+ │  │ (HDFS)   │   │ (HDFS)   │  baca/ │  + driver    │    │  executor    │      │
+ │  └──────────┘   └──────────┘  tulis └──────┬───────┘    └──────────────┘      │
+ │                                            │ event log                        │
+ │                                     ┌──────▼────────┐   ┌──────────┐          │
+ │                                     │ spark-history │   │ mongodb  │◄─ hasil  │
+ │                                     └───────────────┘   └──────────┘  prediksi│
+ └───────────────────────────────────────────────────────────────────────────────┘
+   Folder repo yang di-mount:  ./data  ./src  ./scripts
+```
+
+| Service | Image | Fungsi | Batas RAM |
+|---|---|---|---|
+| **namenode** | `bde2020/hadoop-namenode` (Hadoop 3.2.1) | "Daftar isi" HDFS: mencatat file dan lokasi bloknya, tidak menyimpan isi data | 1 GB |
+| **datanode** | `bde2020/hadoop-datanode` | Tempat isi file HDFS disimpan. 1 datanode, replikasi 1 (mode *pseudo-distributed*) | 1 GB |
+| **spark-master** | `sparkify-spark:3.5.1` (dari `infra/spark/Dockerfile`) | Membagi kerja ke worker. `spark-submit` dijalankan di sini, jadi **driver** juga di sini | 3 GB |
+| **spark-worker** | `sparkify-spark:3.5.1` | Menjalankan **executor** yang mengolah data (2 core, 3 GB) | 4 GB |
+| **spark-history** | `sparkify-spark:3.5.1` | Riwayat job yang sudah selesai (durasi stage, jumlah task) untuk benchmark | 512 MB |
+| **mongodb** | `mongo:7.0` | Menyimpan hasil prediksi churn | 1 GB |
+
+### Alamat Web UI
+
+| UI | Alamat |
+|---|---|
+| HDFS NameNode | http://localhost:9870 |
+| HDFS DataNode | http://localhost:9864 |
+| Spark Master | http://localhost:8080 |
+| Spark Worker | http://localhost:8081 |
+| Spark Job (hanya saat job berjalan) | http://localhost:4040 |
+| Spark History (job selesai) | http://localhost:18080 |
+| MongoDB (pakai MongoDB Compass) | `mongodb://localhost:27017` |
+
+### Folder yang di-mount ke container
+
+| Di laptop | Di container | Kegunaan |
+|---|---|---|
+| `./data` | `/data` | dataset mentah → `hdfs dfs -put /data/...`; hasil `data/ml_results/` |
+| `./src` | `/opt/spark-apps` | skrip `src/etl`, `src/ml` |
+| `./scripts` | `/opt/spark-scripts` | skrip `scripts/0x_*` |
+
+Perubahan file di laptop langsung terlihat di container tanpa build ulang.
+
+### Volume (data tetap ada walau container dimatikan)
+
+`hdfs_namenode` (metadata HDFS), `hdfs_datanode` (isi file HDFS), `mongo_data` (database MongoDB), `spark_events` (riwayat job).
+
+---
+
+## 6. Konfigurasi
+
+### `infra/hadoop.env`
+Dibaca image bde2020 lalu diubah menjadi `core-site.xml` / `hdfs-site.xml`.
+
+| Variabel | Arti |
+|---|---|
+| `CORE_CONF_fs_defaultFS=hdfs://namenode:9000` | alamat HDFS |
+| `HDFS_CONF_dfs_permissions_enabled=false` | tanpa cek izin user, agar Spark bisa menulis |
+| `HDFS_CONF_dfs_webhdfs_enabled=true` | Web UI bisa menjelajah file |
+| `HDFS_CONF_dfs_replication=1` | target salinan per blok = 1 karena datanode hanya 1. Default 3 membuat semua blok *under-replicated* |
+
+### `infra/spark/Dockerfile`
+Image `apache/spark:3.5.1-python3` (Python 3.8) ditambah `numpy` (wajib untuk MLlib), `pandas` (`toPandas()`, `pyspark.ml.functions`), dan `pymongo` (akses MongoDB).
+
+### `infra/spark/spark-defaults.conf`
+Berlaku otomatis untuk setiap `spark-submit`.
+
+| Setting | Arti |
+|---|---|
+| `spark.master spark://spark-master:7077` | job dikirim ke cluster |
+| `spark.driver.memory 2g` / `spark.executor.memory 2g` | heap Java driver (di spark-master) dan executor (di spark-worker) |
+| `spark.hadoop.fs.defaultFS` | path `/bigdata/...` otomatis dianggap path HDFS |
+| `spark.eventLog.*` | riwayat job untuk History Server |
+| `spark.jars.ivy /tmp/.ivy2` | supaya `--packages` tidak error di image apache/spark |
+| `spark.sql.shuffle.partitions 8` | default 200 terlalu banyak untuk 2 core |
+
+Batas container (3 GB / 4 GB) lebih besar dari 2g karena masih ada *overhead* Spark (±10%, min. 384 MB) dan proses Python terpisah.
+
+Override untuk satu job saja:
+```bash
+docker exec spark-master /opt/spark/bin/spark-submit \
+  --driver-memory 3g --executor-memory 3g --conf spark.sql.shuffle.partitions=16 \
+  /opt/spark-apps/ml/03_feature_and_train.py
+```
+
+---
+
+## 7. Perintah Sehari-hari
+
+```bash
+docker compose stop                    # matikan sementara (data tetap ada)
+docker compose start                   # nyalakan lagi
+docker compose logs -f spark-worker    # lihat log satu service
+docker compose down                    # hapus container, VOLUME TETAP ADA
+docker compose down -v                 # hapus container + SEMUA DATA HDFS & MONGO
+```
+
+Melihat isi HDFS dan MongoDB:
+```bash
+docker exec namenode hdfs dfs -ls -R /bigdata/sparkify
+docker exec mongodb mongosh sparkify_db --quiet --eval \
+  "db.churn_predictions.find({}, {_id:0}).sort({churn_probability:-1}).limit(5)"
+```
+
+---
+
+## 8. Troubleshooting
+
+| Gejala | Penyebab & solusi |
+|---|---|
+| Container hilang / `Exit Code 137` | Kehabisan RAM. Naikkan RAM Docker Desktop, atau turunkan `mem_limit` spark-worker ke `3g` dan `SPARK_WORKER_MEMORY` ke `2G` |
+| `ModuleNotFoundError: numpy` | Image belum di-build ulang: `docker compose up -d --build` |
+| `ModuleNotFoundError: pyspark` saat `python3 skrip.py` | Skrip PySpark harus dijalankan dengan `spark-submit`, bukan `python3` |
+| Datanode tidak muncul di `dfsadmin -report` (*clusterID mismatch*) | Volume namenode dibuat ulang tetapi volume datanode lama masih ada: `docker compose down -v` lalu `up` lagi |
+| Web UI HDFS menunjukkan *under-replicated blocks* | File di-upload sebelum replikasi 1 aktif: `docker exec namenode hdfs dfs -setrep -w 1 /bigdata` |
+| `Path does not exist: hdfs://...` | Langkah sebelumnya di pipeline belum dijalankan. Cek dengan `hdfs dfs -ls -R /bigdata/sparkify` |
+| `curl: (22) ... 416` saat ingest | File di `data/` rusak dari unduhan sebelumnya. Hapus file itu lalu jalankan ulang |
+| Port sudah dipakai (`port is already allocated`) | Ubah sisi kiri mapping port, mis. `"18081:8081"` |
+| Job sangat lambat / banyak *spill* | Normal untuk dataset full di laptop. Pakai Parquet, hindari `.toPandas()`/`.collect()` pada data besar |
+
+---
+
+## 9. Catatan Windows (CMD / PowerShell)
+
+- File `.sh` butuh bash. Jalankan di **Git Bash**, atau dari PowerShell dengan path lengkap:
+  `& "C:\Program Files\Git\bin\bash.exe" scripts/01_hdfs_ingest.sh`
+  (perintah `bash` biasa di PowerShell memanggil WSL, bukan Git Bash).
+- Semua perintah `docker ...` sama di CMD, PowerShell, dan Git Bash. Bedanya hanya penyambung baris: `\` di bash, `^` di CMD, `` ` `` di PowerShell, atau tulis dalam satu baris.
+- Di Git Bash, `docker exec` dengan path `/data/...` bisa diubah menjadi path Windows. Jika perintah manual gagal dengan path `C:/Program Files/Git/...`, jalankan `export MSYS_NO_PATHCONV=1` terlebih dahulu (skrip `01_hdfs_ingest.sh` sudah melakukannya).
