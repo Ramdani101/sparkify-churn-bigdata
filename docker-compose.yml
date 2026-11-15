@@ -1,16 +1,42 @@
+# Stack lokal: HDFS (1 namenode + 1 datanode) + Spark standalone + Spark History Server + MongoDB
+# Taruh file ini di root repo (path relatif ./src, ./scripts, ./data, ./infra mengacu ke root repo).
+
+x-spark-common: &spark-common
+  build: ./infra/spark            # apache/spark:3.5.1-python3 + numpy, pandas, pymongo
+  image: sparkify-spark:3.5.1
+  user: root
+  restart: unless-stopped
+  environment:
+    - PYSPARK_PYTHON=python3
+  volumes:
+    - ./src:/opt/spark-apps
+    - ./scripts:/opt/spark-scripts
+    - ./data:/data
+    - ./infra/spark/spark-defaults.conf:/opt/spark/conf/spark-defaults.conf:ro
+    - spark_events:/opt/spark-events
+  networks:
+    - bigdata-net
+
 services:
   namenode:
     image: bde2020/hadoop-namenode:2.0.0-hadoop3.2.1-java8
     container_name: namenode
     hostname: namenode
+    restart: unless-stopped
+    mem_limit: 1g
     ports:
-      - "9870:9870"
-      - "9000:9000"
+      - "9870:9870"   # HDFS Web UI
+      - "9000:9000"   # HDFS RPC
     volumes:
       - hdfs_namenode:/hadoop/dfs/name
-      - ./data:/data
+      - ./data:/data  # supaya bisa: hdfs dfs -put /data/...
     env_file:
       - ./infra/hadoop.env
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9870/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - bigdata-net
 
@@ -18,10 +44,15 @@ services:
     image: bde2020/hadoop-datanode:2.0.0-hadoop3.2.1-java8
     container_name: datanode
     hostname: datanode
+    restart: unless-stopped
+    mem_limit: 1g
     depends_on:
-      - namenode
+      namenode:
+        condition: service_healthy
+    environment:
+      - SERVICE_PRECONDITION=namenode:9870
     ports:
-      - "9864:9864"
+      - "9864:9864"   # DataNode Web UI
     volumes:
       - hdfs_datanode:/hadoop/dfs/data
     env_file:
@@ -30,45 +61,61 @@ services:
       - bigdata-net
 
   spark-master:
-    image: apache/spark:3.5.1-python3
+    <<: *spark-common
     container_name: spark-master
     hostname: spark-master
-    user: root
+    mem_limit: 3g     # driver spark-submit berjalan di container ini (spark.driver.memory=2g)
     command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master
+    depends_on:
+      namenode:
+        condition: service_healthy
     ports:
-      - "8080:8080"
-      - "7077:7077"
-    volumes:
-      - ./src:/opt/spark-apps
-      - ./data:/data
-    networks:
-      - bigdata-net
+      - "8080:8080"   # Spark Master UI
+      - "7077:7077"   # Spark Master RPC
+      - "4040:4040"   # Spark Application UI (saat job berjalan)
 
   spark-worker:
-    image: apache/spark:3.5.1-python3
+    <<: *spark-common
     container_name: spark-worker
     hostname: spark-worker
-    user: root
+    mem_limit: 4g
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     depends_on:
       - spark-master
-    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077
     environment:
+      - PYSPARK_PYTHON=python3
       - SPARK_WORKER_CORES=2
       - SPARK_WORKER_MEMORY=3G
-    volumes:
-      - ./src:/opt/spark-apps
-      - ./data:/data
-    networks:
-      - bigdata-net
+    ports:
+      - "8081:8081"   # Spark Worker UI
+
+  spark-history:
+    <<: *spark-common
+    container_name: spark-history
+    hostname: spark-history
+    mem_limit: 512m
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.history.HistoryServer
+    depends_on:
+      - spark-master
+    ports:
+      - "18080:18080" # riwayat job yang sudah selesai (untuk benchmark & screenshot)
 
   mongodb:
     image: mongo:7.0
     container_name: mongodb
     hostname: mongodb
+    restart: unless-stopped
+    mem_limit: 1g
+    command: ["mongod", "--wiredTigerCacheSizeGB", "0.5"]  # default memakai 50% RAM
     ports:
       - "27017:27017"
     volumes:
       - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
     networks:
       - bigdata-net
 
@@ -76,6 +123,7 @@ volumes:
   hdfs_namenode:
   hdfs_datanode:
   mongo_data:
+  spark_events:
 
 networks:
   bigdata-net:
