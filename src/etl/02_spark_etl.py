@@ -16,7 +16,7 @@ def main():
     # Path input & output (Bisa dioverride lewat argumen CLI saat testing lokal vs HDFS)
     input_path = sys.argv[1] if len(sys.argv) > 1 else "hdfs://namenode:9000/bigdata/sparkify/raw/mini_sparkify_event_data.json"
     output_parquet_path = sys.argv[2] if len(sys.argv) > 2 else "hdfs://namenode:9000/bigdata/sparkify/processed/clean_events.parquet"
-    local_report_dir = "reports/person2_sql_outputs"
+    local_report_dir = "/data/etl_results"  # /data = folder ./data di laptop (di-mount)
     os.makedirs(local_report_dir, exist_ok=True)
 
     print("=" * 60)

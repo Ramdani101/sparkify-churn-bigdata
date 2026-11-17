@@ -15,7 +15,7 @@ Sparkify event log (JSON) ─► HDFS ─► Spark SQL (ETL & analisis) ─► S
 | Kebutuhan | Keterangan |
 |---|---|
 | Docker Desktop | *Settings → Resources*: RAM **8–10 GB**, CPU ≥ 4, disk ≥ 40 GB (dataset full) |
-| Git | Perintah di README ini ditulis untuk **Git Bash**. Lihat [Catatan Windows](#9-catatan-windows-cmd--powershell) untuk CMD/PowerShell |
+| Git | Perintah di README ini ditulis untuk **Git Bash**. Lihat [Catatan Windows](#10-catatan-windows-cmd--powershell) untuk CMD/PowerShell |
 | Internet | build image pertama kali & unduh dataset |
 
 ---
@@ -33,20 +33,25 @@ docker compose ps                     # namenode, datanode, mongodb harus "healt
 # 2. Unduh dataset mini ke ./data lalu upload ke HDFS
 bash scripts/01_hdfs_ingest.sh
 
-# 3. Feature engineering + training (GBT & Logistic Regression)  ±5 menit
-docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/ml/03_feature_and_train.py \
-    --input hdfs://namenode:9000/bigdata/sparkify/raw/mini_sparkify_event_data.json
+# 3. ETL: bersihkan data, beri label churn, 3 analisis Spark SQL  (±1 menit)
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/etl/02_spark_etl.py
 
-# 4. Simpan pengguna berisiko churn ke MongoDB, lalu baca kembali
+# 4. Feature engineering + training GBT & Logistic Regression     (±5 menit)
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/ml/03_feature_and_train.py
+
+# 5. Simpan pengguna berisiko churn ke MongoDB, lalu baca kembali
 docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-scripts/04_mongo_serve.py
 ```
 
-> Tanpa `--input`, langkah 3 membaca data bersih hasil ETL di `/bigdata/sparkify/processed/clean_events.parquet`. Skrip ETL (`02`) masih dalam pengerjaan.
-
 **Hasil yang muncul:**
-- **HDFS** `/bigdata/sparkify/`: `features/`, `models/`, `output/predictions_{gbt,baseline}.parquet`
-- **Laptop** `data/ml_results/ml_summary_frac1.0.json`: metrik evaluasi, parameter terbaik, waktu eksekusi
-- **MongoDB** `sparkify_db.churn_predictions`: satu dokumen per pengguna yang diprediksi churn
+
+| Lokasi | Isi |
+|---|---|
+| HDFS `/bigdata/sparkify/processed/clean_events.parquet` | data bersih + label churn (hasil langkah 3) |
+| HDFS `/bigdata/sparkify/features/`, `models/`, `output/` | fitur per pengguna, model, prediksi data uji (hasil langkah 4) |
+| Laptop `data/etl_results/*.csv` | hasil 3 analisis Spark SQL, untuk tabel/grafik artikel |
+| Laptop `data/ml_results/ml_summary_frac1.0.json` | metrik evaluasi, parameter terbaik, feature importance, waktu eksekusi |
+| MongoDB `sparkify_db.churn_predictions` | satu dokumen per pengguna yang diprediksi churn |
 
 ### Cek bahwa cluster berfungsi
 
@@ -58,23 +63,126 @@ docker exec mongodb mongosh --quiet --eval "db.adminCommand('ping')"            
 
 ---
 
-## 3. Struktur Repo
+## 3. Alur Pipeline
 
 ```
-├── docker-compose.yml          definisi semua container
+01 ingest            02 ETL                       03 feature & train                04 serve
+JSON ─► HDFS raw/ ─► clean_events.parquet ─────► features/ models/ output/ ─────► MongoDB
+                     + 3 CSV analisis SQL         + ml_summary.json
+```
+
+### 3.1 Ingest — `scripts/01_hdfs_ingest.sh`
+Mengunduh dataset ke `data/`, lalu meng-upload ke `hdfs:///bigdata/sparkify/raw/` dan menampilkan bukti penyimpanan (`ls`, `fsck`, `dfsadmin -report`).
+
+### 3.2 ETL & Analisis Spark SQL — `src/etl/02_spark_etl.py`
+
+| Tahap | Proses |
+|---|---|
+| Baca | JSON mentah dari HDFS `raw/` |
+| Cleaning | buang baris tanpa `userId` (pengguna tamu / belum login) dan baris duplikat |
+| Konversi waktu | `ts` & `registration` (milidetik) → `event_time`, `reg_time`, `hour`, `dayofweek` (zona waktu UTC) |
+| Label churn | pengguna yang pernah membuka halaman **`Cancellation Confirmation`** → `churn = 1` di semua barisnya, lainnya `churn = 0` |
+| Analisis Spark SQL | 3 analisis di bawah, hasilnya disimpan sebagai CSV di `data/etl_results/` |
+| Simpan | Parquet (snappy) ke `processed/clean_events.parquet` |
+
+| Analisis | Pertanyaan | File |
+|---|---|---|
+| 1 | Berapa churn rate per subscription level (free/paid) dan gender? | `analisis_1_level_gender.csv` |
+| 2 | Bagaimana rata-rata perilaku pengguna churn vs bertahan (lagu, like/dislike, iklan, error, sesi)? | `analisis_2_perilaku_user.csv` |
+| 3 | Bagaimana pola aktivitas memutar lagu per jam? | `analisis_3_aktivitas_per_jam.csv` |
+
+Hasil pada dataset mini: 286.500 → 278.154 baris (8.346 baris tanpa `userId` dibuang, 0 duplikat), 225 pengguna, 52 churn (23,1%). Ukuran Parquet 9,4 MB dari JSON 123 MB.
+
+### 3.3 Feature Engineering & Training — `src/ml/03_feature_and_train.py`
+
+**1. Fitur per pengguna.** Log aktivitas (satu baris per event) dirangkum menjadi satu baris per pengguna:
+
+| Fitur | Arti |
+|---|---|
+| `tenure_days` | lama berlangganan (hari) |
+| `active_days`, `total_sessions` | jumlah hari aktif dan jumlah sesi |
+| `songs_per_session`, `songs_per_day` | intensitas mendengarkan |
+| `avg_session_minutes` | rata-rata durasi sesi |
+| `thumbs_up_ratio`, `thumbs_down_ratio` | like / dislike per lagu |
+| `ads_per_song` | iklan per lagu |
+| `playlist_per_song`, `friends_added` | keterikatan dengan aplikasi |
+| `downgrade_visits`, `help_error_count` | kunjungan halaman downgrade, bantuan, dan error |
+| `level`, `gender` | kategori (level terakhir pengguna) |
+
+- Fitur memakai **rasio**, bukan total mentah, karena pengguna churn berhenti lebih awal sehingga totalnya pasti lebih kecil.
+- Halaman `Cancel` dan `Cancellation Confirmation` **tidak dipakai** sebagai fitur karena keduanya adalah definisi label (*data leakage*).
+
+**2. Split train/test 80:20** secara *stratified* (porsi churn sama di kedua bagian), `seed = 42`.
+
+**3. Bobot kelas.** Pengguna churn hanya ±23%, jadi diberi bobot lebih besar agar model tidak sekadar menebak "tidak churn".
+
+**4. Preprocessing (Spark ML Pipeline):** `StringIndexer` + `OneHotEncoder` (kategori → angka) → `VectorAssembler` (gabung fitur) → `StandardScaler` (samakan skala).
+
+**5. Model & tuning.** Kedua model dipilih setelannya dengan `CrossValidator` 3-fold berdasarkan AUC-ROC:
+
+| Model | Peran | Grid parameter |
+|---|---|---|
+| `GBTClassifier` | model utama: banyak decision tree yang dibangun berurutan, tiap pohon memperbaiki kesalahan pohon sebelumnya | `maxDepth` {3, 5} × `maxIter` {20, 50} |
+| `LogisticRegression` | baseline pembanding | `regParam` {0, 0,01, 0,1} |
+
+**6. Evaluasi pada data test:**
+
+| Metrik | Arti |
+|---|---|
+| AUC-ROC | kemampuan mengurutkan pengguna dari paling berisiko ke paling aman (0,5 = acak, 1 = sempurna). **Metrik utama** |
+| AUC-PR | seperti AUC-ROC tetapi fokus ke kelas churn; patokan acak = porsi churn (±0,23) |
+| Precision churn | dari yang diprediksi churn, berapa yang benar churn |
+| Recall churn | dari yang benar churn, berapa yang tertangkap model |
+| F1 churn | keseimbangan precision dan recall |
+| Accuracy | persentase tebakan benar. Menyesatkan pada data tidak seimbang (menebak "tidak churn" semua sudah ±77%) |
+| Confusion matrix | jumlah TP, FP, FN, TN |
+
+**7. Feature importance** (GBT) atau koefisien (LR) untuk melihat fitur yang paling berpengaruh.
+
+**8. Simpan** fitur, model, dan prediksi ke HDFS, serta ringkasan ke `data/ml_results/ml_summary_frac{fraction}.json`. Kolom prediksi: `userId, label, prediction, churn_probability, level, total_songs, model`.
+
+Opsi:
+```bash
+--input <path>       # default: hdfs://namenode:9000/bigdata/sparkify/processed/clean_events.parquet
+--fraction 0.25      # eksperimen skala data: pakai 25% pengguna (model & prediksi tidak disimpan)
+```
+
+### 3.4 Serve ke MongoDB — `scripts/04_mongo_serve.py`
+Membaca `output/predictions_gbt.parquet`, mengambil pengguna dengan `prediction == 1`, lalu menulisnya ke `sparkify_db.churn_predictions` (isi lama dihapus dulu agar tidak dobel). Setelah itu membaca kembali 5 pengguna dengan peluang churn tertinggi.
+
+### 3.5 Menjalankan dengan dataset full
+
+```bash
+bash scripts/01_hdfs_ingest.sh full
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/etl/02_spark_etl.py \
+    hdfs://namenode:9000/bigdata/sparkify/raw/sparkify_event_data.json
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/ml/03_feature_and_train.py
+docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-scripts/04_mongo_serve.py
+```
+
+> Dataset mini dan full menulis hasil ke lokasi yang sama (`processed/`, `features/`, `models/`, `output/`, `data/etl_results/`, `data/ml_results/`). Hasil run terakhir menimpa run sebelumnya, jadi jalankan dataset full paling akhir dan salin `data/` sebelum menjalankan ulang dataset mini.
+
+---
+
+## 4. Struktur Repo
+
+```
+├── docker-compose.yml               definisi semua container
 ├── infra/
-│   ├── hadoop.env              konfigurasi HDFS
+│   ├── hadoop.env                   konfigurasi HDFS
 │   └── spark/
-│       ├── Dockerfile          image Spark + numpy, pandas, pymongo
-│       └── spark-defaults.conf konfigurasi default spark-submit
-├── scripts/
-│   ├── 01_hdfs_ingest.sh       unduh dataset + upload ke HDFS
-│   └── 04_mongo_serve.py       prediksi HDFS → MongoDB + read-back
-├── src/
-│   ├── etl/                    pembersihan data & analisis Spark SQL
-│   └── ml/                     feature engineering, training, evaluasi
-├── paper/                      artikel & screenshot
-└── data/                       dataset & hasil (tidak di-commit, ada di .gitignore)
+│       ├── Dockerfile               image Spark + numpy, pandas, pymongo
+│       └── spark-defaults.conf      konfigurasi default spark-submit
+├── scripts/                         skrip infrastruktur
+│   ├── 01_hdfs_ingest.sh            unduh dataset + upload ke HDFS
+│   └── 04_mongo_serve.py            prediksi HDFS → MongoDB + read-back
+├── src/                             pipeline pengolahan data
+│   ├── etl/02_spark_etl.py          cleaning, label churn, 3 analisis Spark SQL
+│   └── ml/03_feature_and_train.py   feature engineering, training, evaluasi
+├── paper/                           artikel & screenshot
+└── data/                            dataset & hasil (tidak di-commit, ada di .gitignore)
+    ├── etl_results/                 CSV analisis Spark SQL
+    └── ml_results/                  ringkasan metrik model
 ```
 
 ### Layout HDFS
@@ -89,7 +197,7 @@ docker exec mongodb mongosh --quiet --eval "db.adminCommand('ping')"            
 
 ---
 
-## 4. Dataset
+## 5. Dataset
 
 | Item | Mini | Full |
 |---|---|---|
@@ -115,7 +223,7 @@ curl -fL https://udacity-dsnd.s3.amazonaws.com/sparkify/mini_sparkify_event_data
 
 ---
 
-## 5. Arsitektur Cluster
+## 6. Arsitektur Cluster
 
 ```
               Laptop (Docker Desktop)                       jaringan: bigdata-net
@@ -157,9 +265,9 @@ curl -fL https://udacity-dsnd.s3.amazonaws.com/sparkify/mini_sparkify_event_data
 
 | Di laptop | Di container | Kegunaan |
 |---|---|---|
-| `./data` | `/data` | dataset mentah → `hdfs dfs -put /data/...`; hasil `data/ml_results/` |
-| `./src` | `/opt/spark-apps` | skrip `src/etl`, `src/ml` |
-| `./scripts` | `/opt/spark-scripts` | skrip `scripts/0x_*` |
+| `./data` | `/data` | dataset mentah → `hdfs dfs -put /data/...`; hasil `data/etl_results/`, `data/ml_results/` |
+| `./src` | `/opt/spark-apps` | `src/etl/02_spark_etl.py`, `src/ml/03_feature_and_train.py` |
+| `./scripts` | `/opt/spark-scripts` | `scripts/04_mongo_serve.py` |
 
 Perubahan file di laptop langsung terlihat di container tanpa build ulang.
 
@@ -169,7 +277,7 @@ Perubahan file di laptop langsung terlihat di container tanpa build ulang.
 
 ---
 
-## 6. Konfigurasi
+## 7. Konfigurasi
 
 ### `infra/hadoop.env`
 Dibaca image bde2020 lalu diubah menjadi `core-site.xml` / `hdfs-site.xml`.
@@ -207,7 +315,7 @@ docker exec spark-master /opt/spark/bin/spark-submit \
 
 ---
 
-## 7. Perintah Sehari-hari
+## 8. Perintah Sehari-hari
 
 ```bash
 docker compose stop                    # matikan sementara (data tetap ada)
@@ -226,7 +334,7 @@ docker exec mongodb mongosh sparkify_db --quiet --eval \
 
 ---
 
-## 8. Troubleshooting
+## 9. Troubleshooting
 
 | Gejala | Penyebab & solusi |
 |---|---|
@@ -242,7 +350,7 @@ docker exec mongodb mongosh sparkify_db --quiet --eval \
 
 ---
 
-## 9. Catatan Windows (CMD / PowerShell)
+## 10. Catatan Windows (CMD / PowerShell)
 
 - File `.sh` butuh bash. Jalankan di **Git Bash**, atau dari PowerShell dengan path lengkap:
   `& "C:\Program Files\Git\bin\bash.exe" scripts/01_hdfs_ingest.sh`
