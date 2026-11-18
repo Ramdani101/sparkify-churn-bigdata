@@ -95,11 +95,25 @@ Hasil pada dataset mini: 286.500 → 278.154 baris (8.346 baris tanpa `userId` d
 
 ### 3.3 Feature Engineering & Training — `src/ml/03_feature_and_train.py`
 
+**0. Jendela observasi & prediksi.** Agar semua pengguna diamati pada periode yang sama, data dibagi berdasarkan waktu:
+
+```
+|<---- 30 hari pertama: fitur ---->|<---- sisa periode: label ---->|
+awal data                       cutoff                        akhir data
+```
+
+- Fitur hanya dihitung dari event **sebelum cutoff**.
+- Label = 1 jika pengguna membuka `Cancellation Confirmation` **setelah cutoff** (model memprediksi churn di masa depan).
+- Pengguna yang sudah churn sebelum cutoff dikeluarkan.
+
+Dataset mini: 182 pengguna, 22 churn (12,1%) dengan jendela 30 hari.
+
 **1. Fitur per pengguna.** Log aktivitas (satu baris per event) dirangkum menjadi satu baris per pengguna:
 
 | Fitur | Arti |
 |---|---|
-| `tenure_days` | lama berlangganan (hari) |
+| `tenure_days` | umur akun saat prediksi: cutoff − tanggal registrasi (hari) |
+| `recency_days` | hari sejak aktivitas terakhir sebelum cutoff |
 | `active_days`, `total_sessions` | jumlah hari aktif dan jumlah sesi |
 | `songs_per_session`, `songs_per_day` | intensitas mendengarkan |
 | `avg_session_minutes` | rata-rata durasi sesi |
@@ -107,7 +121,7 @@ Hasil pada dataset mini: 286.500 → 278.154 baris (8.346 baris tanpa `userId` d
 | `ads_per_song` | iklan per lagu |
 | `playlist_per_song`, `friends_added` | keterikatan dengan aplikasi |
 | `downgrade_visits`, `help_error_count` | kunjungan halaman downgrade, bantuan, dan error |
-| `level`, `gender` | kategori (level terakhir pengguna) |
+| `level` | kategori free / paid (level terakhir pengguna) |
 
 - Fitur memakai **rasio**, bukan total mentah, karena pengguna churn berhenti lebih awal sehingga totalnya pasti lebih kecil.
 - Halaman `Cancel` dan `Cancellation Confirmation` **tidak dipakai** sebagai fitur karena keduanya adalah definisi label (*data leakage*).
@@ -145,6 +159,7 @@ Opsi:
 ```bash
 --input <path>       # default: hdfs://namenode:9000/bigdata/sparkify/processed/clean_events.parquet
 --fraction 0.25      # eksperimen skala data: pakai 25% pengguna (model & prediksi tidak disimpan)
+--obs-days 30        # panjang jendela observasi (hari); 0 = fitur dari seluruh periode, label = pernah churn
 ```
 
 ### 3.4 Serve ke MongoDB — `scripts/04_mongo_serve.py`

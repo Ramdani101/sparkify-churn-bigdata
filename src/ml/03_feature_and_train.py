@@ -5,8 +5,10 @@ Alur: event log (HDFS) -> tabel fitur per pengguna -> Pipeline MLlib
       -> GBTClassifier vs baseline, tuning CrossValidator -> prediksi & model ke HDFS.
 
 Input  : Parquet bersih dari ETL Orang 2 (default) atau JSON mentah (untuk prototipe).
-         Kolom wajib: userId, sessionId, ts, page, level, gender, registration.
-         Kolom `churn` opsional; jika tidak ada, dibuat dari halaman "Cancellation Confirmation".
+         Kolom wajib: userId, sessionId, ts, page, level, registration.
+Jendela: fitur hanya dari OBS_DAYS hari pertama data (periode sama untuk semua pengguna);
+         label = churn ("Cancellation Confirmation") SETELAH cutoff; yang churn sebelum cutoff dibuang.
+         --obs-days 0 = cara lama (fitur dari seluruh periode, label = pernah churn).
 Output : HDFS /bigdata/sparkify/features/user_features.parquet
          HDFS /bigdata/sparkify/models/{gbt,baseline}_pipeline
          HDFS /bigdata/sparkify/output/predictions_{gbt,baseline}.parquet
@@ -42,13 +44,14 @@ SUMMARY_DIR = "/data/ml_results"
 # Ubah daftar ini jika tim menyepakati fitur lain (kolom harus dibuat di build_user_features).
 # total_songs sengaja tidak dipakai model: total mentah bias durasi (pengguna churn berhenti lebih awal).
 NUM_FEATURES = [
-    "tenure_days", "active_days", "total_sessions", "songs_per_session", "songs_per_day",
+    "tenure_days", "recency_days", "active_days", "total_sessions", "songs_per_session", "songs_per_day",
     "avg_session_minutes", "thumbs_up_ratio", "thumbs_down_ratio", "ads_per_song",
     "playlist_per_song", "friends_added", "downgrade_visits", "help_error_count",
 ]
-CAT_FEATURES = ["level", "gender"]
+CAT_FEATURES = ["level"]
 CHURN_PAGE = "Cancellation Confirmation"  # bersama "Cancel" = label -> tidak boleh jadi fitur
 MS_PER_DAY = 86400000
+OBS_DAYS = 30  # jendela observasi (fitur); sisa periode data = jendela prediksi (label)
 
 
 def as_ms(df, col):
@@ -57,22 +60,30 @@ def as_ms(df, col):
     return (c.cast("double") * 1000).cast("long") if dict(df.dtypes)[col] == "timestamp" else c.cast("long")
 
 
-def load_events(spark, path, fraction):
+def load_events(spark, path, fraction, obs_days=OBS_DAYS):
     events = spark.read.json(path) if path.endswith(".json") else spark.read.parquet(path)
-    return prepare_events(events, fraction)
+    return prepare_events(events, fraction, obs_days)
 
 
-def prepare_events(events, fraction=1.0):
+def prepare_events(events, fraction=1.0, obs_days=OBS_DAYS):
     events = events.filter(F.col("userId").isNotNull() & (F.col("userId") != ""))
-    if "churn" not in events.columns:
-        churned = events.filter(F.col("page") == CHURN_PAGE).select("userId").distinct() \
-                        .withColumn("churn", F.lit(1))
-        events = events.join(churned, "userId", "left").fillna(0, subset=["churn"])
+    events = events.withColumn("ts_ms", as_ms(events, "ts")).withColumn("reg_ms", as_ms(events, "registration"))
+    churn_ms = events.filter(F.col("page") == CHURN_PAGE).groupBy("userId").agg(F.min("ts_ms").alias("churn_ms"))
+    if obs_days > 0:
+        cutoff = events.agg(F.min("ts_ms")).first()[0] + obs_days * MS_PER_DAY
+        events = events.filter(F.col("ts_ms") < cutoff)
+    # titik ukur tenure/recency: cutoff (sama untuk semua); tanpa jendela = aktivitas terakhir tiap pengguna
+    events = events.withColumn("ref_ms", F.lit(cutoff) if obs_days > 0 else F.col("ts_ms"))
+    events = events.drop("churn").join(churn_ms, "userId", "left")
+    if obs_days > 0:
+        # yang sudah churn sebelum cutoff tidak bisa diprediksi lagi -> dibuang
+        events = events.filter(F.col("churn_ms").isNull() | (F.col("churn_ms") >= cutoff))
+    events = events.withColumn("churn", F.col("churn_ms").isNotNull().cast("int"))
     if fraction < 1.0:
         # sampling per PENGGUNA (bukan per event) agar riwayat tiap pengguna tetap utuh
         users = events.select("userId").distinct().sample(fraction=fraction, seed=SEED)
         events = events.join(users, "userId")
-    return events.withColumn("ts_ms", as_ms(events, "ts")).withColumn("reg_ms", as_ms(events, "registration"))
+    return events
 
 
 def build_user_features(events):
@@ -98,9 +109,10 @@ def build_user_features(events):
         cnt("Help", "Error").alias("help_error_count"),
         F.countDistinct("sessionId").alias("total_sessions"),
         F.countDistinct(F.to_date((F.col("ts_ms") / 1000).cast("timestamp"))).alias("active_days"),
-        ((F.max("ts_ms") - F.min("reg_ms")) / MS_PER_DAY).alias("tenure_days"),
+        # umur akun saat prediksi; sebagian registration tercatat setelah event pertama -> ambil yang lebih awal
+        ((F.max("ref_ms") - F.least(F.min("reg_ms"), F.min("ts_ms"))) / MS_PER_DAY).alias("tenure_days"),
+        ((F.max("ref_ms") - F.max("ts_ms")) / MS_PER_DAY).alias("recency_days"),  # hari sejak aktivitas terakhir
         F.max_by("level", "ts_ms").alias("level"),  # level terakhir
-        F.first("gender", ignorenulls=True).alias("gender"),
     )
     songs = F.col("total_songs")
     return (users.join(sessions, "userId", "left")
@@ -185,13 +197,14 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input", default=HDFS + "/processed/clean_events.parquet")
     ap.add_argument("--fraction", type=float, default=1.0, help="porsi pengguna (eksperimen skala data)")
+    ap.add_argument("--obs-days", type=int, default=OBS_DAYS, help="jendela observasi (hari); 0 = seluruh periode")
     args = ap.parse_args()
 
     spark = SparkSession.builder.appName(f"sparkify-ml-frac{args.fraction}").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     timings, t = {}, time.perf_counter()
 
-    users = build_user_features(load_events(spark, args.input, args.fraction)).cache()
+    users = build_user_features(load_events(spark, args.input, args.fraction, args.obs_days)).cache()
     n_users, n_churn = users.count(), users.filter("label = 1").count()
     timings["feature_engineering_s"] = time.perf_counter() - t
     print(f"[fitur] pengguna={n_users} churn={n_churn} ({n_churn / max(n_users, 1):.1%})")
@@ -201,7 +214,8 @@ def main():
     train = add_class_weight(train).cache()
     print(f"[split] train={train.count()} test={test.count()}")
 
-    summary = {"input": args.input, "fraction": args.fraction, "n_users": n_users, "n_churn": n_churn,
+    summary = {"input": args.input, "fraction": args.fraction, "obs_days": args.obs_days,
+               "n_users": n_users, "n_churn": n_churn,
                "features": NUM_FEATURES + CAT_FEATURES, "models": {}, "timings": timings}
     save = args.fraction == 1.0  # run eksperimen skala tidak menimpa model/prediksi final
     if save:
