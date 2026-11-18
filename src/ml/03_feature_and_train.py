@@ -12,7 +12,7 @@ Jendela: fitur hanya dari OBS_DAYS hari pertama data (periode sama untuk semua p
 Output : HDFS /bigdata/sparkify/features/user_features.parquet
          HDFS /bigdata/sparkify/models/{gbt,baseline}_pipeline
          HDFS /bigdata/sparkify/output/predictions_{gbt,baseline}.parquet
-         /data/ml_results/ml_summary_frac{fraction}.json  (= ./data di repo; metrik, parameter, importance, waktu)
+         /data/ml_results/ml_summary_obs{obs_days}_frac{fraction}.json  (= ./data di repo; metrik, parameter, importance, waktu)
          Baseline = LogisticRegression.
 
 Contoh (dari root repo):
@@ -200,7 +200,7 @@ def main():
     ap.add_argument("--obs-days", type=int, default=OBS_DAYS, help="jendela observasi (hari); 0 = seluruh periode")
     args = ap.parse_args()
 
-    spark = SparkSession.builder.appName(f"sparkify-ml-frac{args.fraction}").getOrCreate()
+    spark = SparkSession.builder.appName(f"sparkify-ml-obs{args.obs_days}-frac{args.fraction}").getOrCreate()
     spark.sparkContext.setLogLevel("WARN")
     timings, t = {}, time.perf_counter()
 
@@ -244,7 +244,7 @@ def main():
                  .write.mode("overwrite").parquet(f"{HDFS}/output/predictions_{tag}.parquet"))
 
     os.makedirs(SUMMARY_DIR, exist_ok=True)
-    out = os.path.join(SUMMARY_DIR, f"ml_summary_frac{args.fraction}.json")
+    out = os.path.join(SUMMARY_DIR, f"ml_summary_obs{args.obs_days}_frac{args.fraction}.json")
     with open(out, "w") as f:
         json.dump(summary, f, indent=2)
     print(f"[selesai] ringkasan: {out} | waktu: {json.dumps({k: round(v, 1) for k, v in timings.items()})}")
