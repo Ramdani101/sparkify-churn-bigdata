@@ -50,7 +50,7 @@ docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-scripts/04_mongo
 | HDFS `/bigdata/sparkify/processed/clean_events.parquet` | data bersih + label churn (hasil langkah 3) |
 | HDFS `/bigdata/sparkify/features/`, `models/`, `output/` | fitur per pengguna, model, prediksi data uji (hasil langkah 4) |
 | Laptop `data/etl_results/*.csv` | hasil 3 analisis Spark SQL, untuk tabel/grafik artikel |
-| Laptop `data/ml_results/ml_summary_frac1.0.json` | metrik evaluasi, parameter terbaik, feature importance, waktu eksekusi |
+| Laptop `data/ml_results/ml_summary_obs30_frac1.0.json` | metrik evaluasi, parameter terbaik, feature importance, waktu eksekusi |
 | MongoDB `sparkify_db.churn_predictions` | satu dokumen per pengguna yang diprediksi churn |
 
 ### Cek bahwa cluster berfungsi
@@ -153,7 +153,7 @@ Dataset mini: 182 pengguna, 22 churn (12,1%) dengan jendela 30 hari.
 
 **7. Feature importance** (GBT) atau koefisien (LR) untuk melihat fitur yang paling berpengaruh.
 
-**8. Simpan** fitur, model, dan prediksi ke HDFS, serta ringkasan ke `data/ml_results/ml_summary_frac{fraction}.json`. Kolom prediksi: `userId, label, prediction, churn_probability, level, total_songs, model`.
+**8. Simpan** fitur, model, dan prediksi ke HDFS, serta ringkasan ke `data/ml_results/ml_summary_obs{obs_days}_frac{fraction}.json` (run dengan `--obs-days`/`--fraction` berbeda tidak saling menimpa). Kolom prediksi: `userId, label, prediction, churn_probability, level, total_songs, model`.
 
 Opsi:
 ```bash
