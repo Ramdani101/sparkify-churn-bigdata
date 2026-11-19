@@ -175,6 +175,21 @@ docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-apps/ml/03_featu
 docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-scripts/04_mongo_serve.py
 ```
 
+**Hasil dataset full (30 hari observasi, run penuh):**
+
+| Item | Nilai |
+|---|---:|
+| Event mentah | 26.259.199 baris |
+| Ukuran file JSON | 12.756.856.160 byte (±12,756 GB) |
+| Pengguna valid (`userId` tidak kosong) | 22.278 |
+| Pengguna churn (`Cancellation Confirmation`) | 5.003 (22,45%) |
+| Pengguna pada jendela observasi | 18.365 |
+| Pengguna churn pada jendela observasi | 2.156 (11,74%) |
+
+Metrik evaluasi GBT pada data uji: AUC-ROC **0,7415**, AUC-PR **0,2778**, accuracy **69,06%**, precision churn **21,85%**, recall churn **67,92%**, dan F1 churn **33,07%**. Parameter terbaik GBT adalah `maxDepth = 3` dan `maxIter = 50`; lima fitur teratas adalah `thumbs_up_ratio`, `thumbs_down_ratio`, `ads_per_song`, `active_days`, dan `total_sessions`.
+
+Sebagai pembanding, Logistic Regression memperoleh AUC-ROC **0,7348**, AUC-PR **0,2385**, accuracy **69,18%**, precision churn **22,06%**, recall churn **68,67%**, dan F1 churn **33,39%**. GBT dipilih sebagai model utama berdasarkan AUC-ROC dan hasil prediksinya disajikan ke MongoDB.
+
 > Dataset mini dan full menulis hasil ke lokasi yang sama (`processed/`, `features/`, `models/`, `output/`, `data/etl_results/`, `data/ml_results/`). Hasil run terakhir menimpa run sebelumnya, jadi jalankan dataset full paling akhir dan salin `data/` sebelum menjalankan ulang dataset mini.
 
 ---
@@ -218,10 +233,10 @@ docker exec spark-master /opt/spark/bin/spark-submit /opt/spark-scripts/04_mongo
 |---|---|---|
 | Sumber | Udacity Data Scientist Nanodegree — `https://udacity-dsnd.s3.amazonaws.com/sparkify/` | sama |
 | Lisensi / ketentuan | Disediakan Udacity untuk keperluan pendidikan; lisensi eksplisit belum ditemukan (perlu dicek) | sama |
-| Ukuran file | 122,5 MB (128.477.301 byte) | ±12 GB (diisi setelah unduh) |
-| Jumlah event (baris) | 286.500 | diisi setelah unduh |
-| Pengguna valid (`userId` tidak kosong) | 225 | diisi |
-| Pengguna churn (`Cancellation Confirmation`) | 52 (±23%) | diisi |
+| Ukuran file | 122,5 MB (128.477.301 byte) | 12,756 GB (12.756.856.160 byte) |
+| Jumlah event (baris) | 286.500 | 26.259.199 |
+| Pengguna valid (`userId` tidak kosong) | 225 | 22.278 |
+| Pengguna churn (`Cancellation Confirmation`) | 52 (±23%) | 5.003 (22,45%) |
 | Format | JSON Lines (1 event per baris) | sama |
 
 Kolom (18): `artist, auth, firstName, gender, itemInSession, lastName, length, level, location, method, page, registration, sessionId, song, status, ts, userAgent, userId`.
